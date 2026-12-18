@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Quiz</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="bar">
+    <h1 id="title">Live Quiz</h1>
+    <div class="row">
+      <span id="status" class="pill">connecting</span>
+      <button id="leave-btn" class="secondary small-btn hidden" type="button">Leave quiz</button>
+    </div>
+  </header>
+
+  <!-- Join -->
+  <section id="s-join" class="card hidden">
+    <h2>Join the quiz</h2>
+    <form id="join-form">
+      <label for="code">Quiz code</label>
+      <input id="code" autocomplete="off" autocapitalize="characters" maxlength="6" placeholder="e.g. K7QX2M" required>
+      <label for="name">Your name</label>
+      <input id="name" autocomplete="nickname" maxlength="24" placeholder="Name on the leaderboard" required>
+      <div class="row" style="margin-top:16px"><button id="join-btn" type="submit">Join</button></div>
+      <div id="join-error" class="error" role="alert"></div>
+    </form>
+  </section>
+
+  <!-- Lobby -->
+  <section id="s-lobby" class="card hidden">
+    <h2>You're in, <span id="lobby-name"></span>!</h2>
+    <p class="muted">Waiting for the host to start. Keep this page open.</p>
+    <p><span id="lobby-count" class="big">0</span> <span class="muted">players joined</span></p>
+  </section>
+
+  <!-- Question -->
+  <section id="s-question" class="card hidden">
+    <div class="qmeta"><span id="q-num"></span><span id="q-secs"></span></div>
+    <div id="q-ready" class="hidden">
+      <p class="muted" style="text-align:center;margin:0">Get ready…</p>
+      <div id="q-countdown" class="countdown">3</div>
+    </div>
+    <div id="q-live">
+      <div class="timer" id="q-timer"><i></i></div>
+      <div id="q-text" class="qtext"></div>
+      <div id="q-options" class="options"></div>
+      <div id="q-banner"></div>
+    </div>
+  </section>
+
+  <!-- Standing (shown in reveal + ended) -->
+  <section id="s-standing" class="card hidden">
+    <div class="stats">
+      <div class="stat"><b id="st-score">0</b><span>score</span></div>
+      <div class="stat"><b id="st-rank">–</b><span id="st-rank-label">rank</span></div>
+      <div class="stat"><b id="st-last">–</b><span>this question</span></div>
+    </div>
+  </section>
+
+  <section id="s-board" class="card hidden">
+    <h2 id="board-title">Leaderboard</h2>
+    <table class="lb"><tbody id="board"></tbody></table>
+    <p id="board-foot" class="muted small"></p>
+    <div id="again" class="row hidden"><button id="again-btn" type="button">Join another quiz</button></div>
+  </section>
+</div>
+
+<script src="/net.js"></script>
+<script>
+const KEY = 'livequiz:player';
+let session = JSON.parse(localStorage.getItem(KEY) || 'null');
+let state = null;       // last snapshot from the server, patched by live events
+let pending = null;     // { questionId, choice, acked } — survives reloads via localStorage
+let notice = null;      // { kind, text } shown under the options
+let resumeFailed = false;
+
+try { pending = JSON.parse(localStorage.getItem(KEY + ':answer') || 'null'); } catch {}
+const savePending = () => localStorage.setItem(KEY + ':answer', JSON.stringify(pending));
+
+const params = new URLSearchParams(location.search);
+if (params.get('code')) $('#code').value = params.get('code').toUpperCase();
+if (session && params.get('code') && session.code !== params.get('code').toUpperCase()) session = null;
+
+const net = new Net({
+  onStatus: (s) => { const el = $('#status'); el.textContent = s; el.className = 'pill ' + s; },
+  onOpen: () => {
+    if (session) net.send({ type: 'resume', code: session.code, playerId: session.playerId, token: session.token });
+    else render();
+  },
+  onMessage: handle,
+});
+
+function handle(msg) {
+  // After leaving, ignore game events that were already in flight.
+  if (!state && msg.type !== 'joined' && msg.type !== 'error') return;
+  switch (msg.type) {
+    case 'joined':
+      session = { code: msg.state.code, playerId: msg.playerId, token: msg.token, name: msg.state.you.name };
+      localStorage.setItem(KEY, JSON.stringify(session));
+      state = msg.state;
+      reconcilePending();
+      break;
+    case 'question':
+      state.phase = 'question';
+      state.question = msg.question;
+      state.index = msg.question.index;
+      state.results = null;
+      if (state.you) state.you.answer = null;
+      notice = null;
+      if (pending && pending.questionId !== msg.question.id) { pending = null; savePending(); }
+      break;
+    case 'answer_ack':
+      if (pending && pending.questionId === msg.questionId) { pending.acked = true; pending.choice = msg.choice; savePending(); }
+      notice = { kind: 'info', text: 'Answer locked in. Waiting for time to run out…' };
+      break;
+    case 'answer_rejected':
+      notice = { kind: 'bad', text: msg.message || 'Answer not accepted' };
+      if (pending && pending.questionId === msg.questionId && msg.code !== 'already_answered') { pending = null; savePending(); }
+      break;
+    case 'results':
+      state.phase = 'reveal';
+      state.results = msg.results;
+      state.leaderboard = msg.results.leaderboard;
+      notice = null;
+      break;
+    case 'you':
+      state.you = msg.you;
+      break;
+    case 'ended':
+      state.phase = 'ended';
+      state.leaderboard = msg.leaderboard;
+      state.playerCount = msg.totalPlayers;
+      break;
+    case 'players':
+      if (state) state.playerCount = msg.playerCount;
+      break;
+    case 'error':
+      if (msg.re === 'resume') {
+        // session is gone (server restarted / quiz expired): start fresh
+        session = null; localStorage.removeItem(KEY);
+        resumeFailed = true;
+        $('#join-error').textContent = msg.message || 'Could not rejoin';
+      } else if (msg.re === 'join') {
+        $('#join-error').textContent = msg.message || 'Could not join';
+        $('#join-btn').disabled = false;
+      } else if (msg.code === 'replaced') {
+        notice = { kind: 'bad', text: msg.message };
+      }
+      break;
+  }
+  render();
+}
+
+/** After (re)connecting: trust the server about whether our answer landed. */
+function reconcilePending() {
+  const q = state.question;
+  const serverAns = state.you && state.you.answer;
+  if (serverAns && q && serverAns.questionId === q.id) {
+    pending = { questionId: q.id, choice: serverAns.choice, acked: true };
+  } else if (pending && state.phase === 'question' && q && pending.questionId === q.id && net.serverNow() <= q.endsAt) {
+    net.send({ type: 'answer', questionId: q.id, choice: pending.choice }); // resend what we tapped while offline
+  } else if (pending && (!q || pending.questionId !== q.id || state.phase !== 'question')) {
+    pending = null;
+  }
+  savePending();
+}
+
+function choose(i) {
+  const q = state.question;
+  if (pending || net.serverNow() > q.endsAt || net.serverNow() < q.startsAt) return;
+  pending = { questionId: q.id, choice: i, acked: false };
+  savePending();
+  notice = net.send({ type: 'answer', questionId: q.id, choice: i })
+    ? { kind: 'info', text: 'Sending…' }
+    : { kind: 'info', text: 'Offline — your answer will be sent as soon as you reconnect.' };
+  render();
+}
+
+// Unacked answer and still online? Resend (server dedupes) until acked or closed.
+setInterval(() => {
+  if (pending && !pending.acked && state && state.phase === 'question' && state.question.id === pending.questionId
+      && net.serverNow() <= state.question.endsAt) {
+    net.send({ type: 'answer', questionId: pending.questionId, choice: pending.choice });
+  }
+}, 1500);
+
+/** Leave this quiz: tell the server (if online), then forget the session on this device. */
+function leaveQuiz(askFirst) {
+  if (askFirst && state && state.phase !== 'ended' &&
+      !confirm(state.phase === 'lobby'
+        ? 'Leave this quiz?'
+        : 'Leave this quiz? Your score so far stays on the leaderboard, but you won\'t be able to come back to it.')) return;
+  if (session) net.send({ type: 'leave' });
+  session = null; state = null; pending = null; notice = null; resumeFailed = false;
+  localStorage.removeItem(KEY); savePending();
+  $('#join-error').textContent = '';
+  $('#code').value = ''; $('#name').value = '';
+  history.replaceState(null, '', '/'); // drop ?code= so a reload doesn't pre-fill it
+  render();
+}
+$('#leave-btn').onclick = () => leaveQuiz(true);
+$('#again-btn').onclick = () => leaveQuiz(false);
+
+$('#join-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  $('#join-error').textContent = '';
+  $('#join-btn').disabled = true;
+  const ok = net.send({ type: 'join', code: $('#code').value.trim().toUpperCase(), name: $('#name').value });
+  if (!ok) { $('#join-error').textContent = 'Not connected yet, try again in a moment'; $('#join-btn').disabled = false; }
+});
+
+// ------------------------------------------------------------------ render
+const show = (id, on) => $(id).classList.toggle('hidden', !on);
+
+function render() {
+  const phase = session && state ? state.phase : 'join';
+  if (phase === 'join' && session && !resumeFailed) {
+    ['#s-join', '#s-lobby', '#s-question', '#s-standing', '#s-board'].forEach((s) => show(s, false));
+    return; // still resuming
+  }
+  $('#title').textContent = state ? state.title : 'Live Quiz';
+  show('#s-join', phase === 'join');
+  show('#s-lobby', phase === 'lobby');
+  show('#s-question', phase === 'question' || phase === 'reveal');
+  show('#s-standing', phase === 'reveal' || phase === 'ended');
+  show('#s-board', phase === 'reveal' || phase === 'ended');
+  show('#leave-btn', phase !== 'join' && phase !== 'ended');
+  show('#again', phase === 'ended');
+  if (phase === 'join') { $('#join-btn').disabled = false; return; }
+
+  if (phase === 'lobby') {
+    $('#lobby-name').textContent = session.name;
+    $('#lobby-count').textContent = state.playerCount;
+  }
+  if (phase === 'question' || phase === 'reveal') renderQuestion();
+  if (phase === 'reveal' || phase === 'ended') renderStanding();
+}
+
+function renderQuestion() {
+  const q = state.question;
+  const reveal = state.phase === 'reveal';
+  const r = state.results;
+  $('#q-num').textContent = `Question ${q.index + 1} of ${q.total}`;
+  $('#q-text').textContent = q.text;
+  const chosen = pending && pending.questionId === q.id ? pending.choice : (state.you && state.you.answer ? state.you.answer.choice : null);
+  const locked = reveal || chosen !== null || net.serverNow() > q.endsAt;
+  $('#q-options').innerHTML = q.options.map((o, i) => {
+    const cls = ['opt'];
+    if (chosen === i) cls.push('chosen');
+    if (reveal) cls.push(i === r.correct ? 'correct' : 'dim');
+    else if (chosen !== null && chosen !== i) cls.push('dim');
+    const n = reveal ? `<span class="n">${r.counts[i]}</span>` : '';
+    return `<button class="${cls.join(' ')}" data-i="${i}" ${locked ? 'disabled' : ''}>${esc(o)}${n}</button>`;
+  }).join('');
+  $('#q-options').querySelectorAll('button').forEach((b) => (b.onclick = () => choose(Number(b.dataset.i))));
+
+  let banner = notice;
+  if (reveal) {
+    const a = state.you && state.you.answer;
+    if (!a) banner = { kind: 'bad', text: "No answer this time." };
+    else if (a.correct) banner = { kind: 'ok', text: `Correct! +${a.points} points` };
+    else banner = { kind: 'bad', text: `Not quite — the answer was “${q.options[r.correct]}”.` };
+  } else if (chosen === null && net.serverNow() > q.endsAt) {
+    banner = { kind: 'bad', text: "Time's up!" };
+  }
+  $('#q-banner').innerHTML = banner ? `<div class="banner ${banner.kind}">${esc(banner.text)}</div>` : '';
+  tick();
+}
+
+function renderStanding() {
+  const you = state.you || {};
+  $('#st-score').textContent = you.score ?? 0;
+  $('#st-rank').textContent = you.rank ? `#${you.rank}` : '–';
+  $('#st-rank-label').textContent = `rank of ${state.playerCount ?? you.totalPlayers ?? ''}`;
+  const a = you.answer;
+  $('#st-last').textContent = state.phase === 'ended' ? '🏁' : a ? (a.correct ? `+${a.points}` : '0') : '–';
+  const ended = state.phase === 'ended';
+  $('#board-title').textContent = ended ? 'Final leaderboard' : 'Leaderboard';
+  $('#board').innerHTML = (state.leaderboard || []).map((p) =>
+    `<tr class="${p.name === session.name ? 'me' : ''}"><td class="r">${p.rank}</td><td>${esc(p.name)}</td><td class="s">${p.score}</td></tr>`
+  ).join('');
+  $('#board-foot').textContent = ended ? 'Thanks for playing!' : (state.results && state.results.isLast ? 'That was the last question.' : 'Next question coming up…');
+}
+
+// Smooth timer: reveal at startsAt, lock at endsAt, both on the server clock.
+function tick() {
+  if (!state || state.phase !== 'question') { show('#q-ready', false); show('#q-live', true); $('#q-secs').textContent = ''; $('#q-timer').classList.add('hidden'); return; }
+  $('#q-timer').classList.remove('hidden');
+  const q = state.question;
+  const t = net.serverNow();
+  const waiting = t < q.startsAt;
+  show('#q-ready', waiting);
+  show('#q-live', !waiting);
+  if (waiting) { $('#q-countdown').textContent = Math.ceil((q.startsAt - t) / 1000); return; }
+  const left = Math.max(0, q.endsAt - t);
+  const frac = left / (q.endsAt - q.startsAt);
+  $('#q-timer > i').style.width = (frac * 100).toFixed(1) + '%';
+  $('#q-timer').classList.toggle('low', left < 3000);
+  $('#q-secs').textContent = `${Math.ceil(left / 1000)}s`;
+}
+let wasOpen = null;
+setInterval(() => {
+  if (!state || state.phase !== 'question') return;
+  const q = state.question, t = net.serverNow();
+  const open = t >= q.startsAt && t <= q.endsAt;
+  if (open !== wasOpen) { wasOpen = open; render(); } else tick(); // re-render at open/close edges
+}, 100);
+
+render();
+</script>
+</body>
+</html>

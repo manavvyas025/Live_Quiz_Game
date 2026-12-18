@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Quiz · Host</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap wide">
+  <header class="bar">
+    <h1 id="title">Host a quiz</h1>
+    <span id="status" class="pill">connecting</span>
+  </header>
+
+  <!-- Create -->
+  <section id="s-create" class="card hidden">
+    <h2>New quiz</h2>
+    <p class="muted small">Edit the questions as JSON. <code>correct</code> is the 0-based index of the right option. Players get 10 seconds per question.</p>
+    <label for="qtitle">Title</label>
+    <input id="qtitle" maxlength="80">
+    <label for="qjson">Questions</label>
+    <textarea id="qjson" spellcheck="false"></textarea>
+    <div class="row" style="margin-top:16px"><button id="create-btn">Create quiz</button></div>
+    <div id="create-error" class="error" role="alert"></div>
+  </section>
+
+  <!-- Dashboard -->
+  <section id="s-dash" class="hidden">
+    <div class="card">
+      <div class="row">
+        <div class="grow">
+          <div class="muted small">Players join at <a id="join-link" target="_blank"></a> with code</div>
+          <div id="code" class="code"></div>
+        </div>
+        <div class="row">
+          <button id="next-btn">Start quiz</button>
+          <button id="end-btn" class="danger">End quiz</button>
+        </div>
+      </div>
+      <div id="host-error" class="error" role="alert"></div>
+      <div class="stats" style="margin-top:8px">
+        <div class="stat"><b id="st-players">0</b><span>players joined</span></div>
+        <div class="stat"><b id="st-connected">0</b><span>connected now</span></div>
+        <div class="stat"><b id="st-answered">–</b><span>answered this question</span></div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="qmeta"><span id="q-num">Lobby</span><span id="q-secs"></span></div>
+        <div class="timer hidden" id="q-timer"><i></i></div>
+        <div id="q-text" class="qtext muted">Press “Start quiz” when everyone is in.</div>
+        <div id="bars" class="bars"></div>
+      </div>
+      <div class="card">
+        <h2 id="board-title">Leaderboard</h2>
+        <table class="lb"><tbody id="board"></tbody></table>
+        <p class="muted small" id="board-foot">Updates after every question.</p>
+      </div>
+    </div>
+    <p class="row"><button id="new-btn" class="secondary">Start a different quiz</button></p>
+  </section>
+</div>
+
+<script src="/net.js"></script>
+<script>
+const KEY = 'livequiz:host';
+let session = JSON.parse(localStorage.getItem(KEY) || 'null');
+let state = null;
+
+const net = new Net({
+  onStatus: (s) => { const el = $('#status'); el.textContent = s; el.className = 'pill ' + s; },
+  onOpen: () => {
+    if (session) net.send({ type: 'host', code: session.code, hostToken: session.hostToken });
+    else showCreate();
+  },
+  onMessage: handle,
+});
+
+async function showCreate() {
+  state = null;
+  render();
+  if (!$('#qjson').value) {
+    const sample = await fetch('/sample-questions.json').then((r) => r.json());
+    $('#qtitle').value = sample.title;
+    $('#qjson').value = JSON.stringify(sample.questions, null, 2);
+  }
+}
+
+function handle(msg) {
+  switch (msg.type) {
+    case 'created':
+      session = { code: msg.code, hostToken: msg.hostToken };
+      localStorage.setItem(KEY, JSON.stringify(session));
+      state = msg.state;
+      break;
+    case 'host_state':
+      state = msg.state;
+      break;
+    case 'question':
+      state.phase = 'question';
+      state.question = msg.question;
+      state.index = msg.question.index;
+      state.answered = 0;
+      state.counts = msg.question.options.map(() => 0);
+      state.results = null;
+      break;
+    case 'progress':
+      state.playerCount = msg.playerCount;
+      state.connected = msg.connected;
+      if (msg.answered !== null && state.phase === 'question') { state.answered = msg.answered; state.counts = msg.counts; }
+      break;
+    case 'results':
+      state.phase = 'reveal';
+      state.results = msg.results;
+      state.leaderboard = msg.results.leaderboard;
+      break;
+    case 'ended':
+      state.phase = 'ended';
+      state.leaderboard = msg.leaderboard;
+      break;
+    case 'error':
+      if (msg.re === 'host') { session = null; localStorage.removeItem(KEY); showCreate(); $('#create-error').textContent = msg.message; return; }
+      if (msg.re === 'create') { $('#create-error').textContent = msg.message; return; }
+      $('#host-error').textContent = msg.message || msg.code;
+      setTimeout(() => ($('#host-error').textContent = ''), 4000);
+      return;
+  }
+  render();
+}
+
+$('#create-btn').onclick = () => {
+  $('#create-error').textContent = '';
+  let questions;
+  try { questions = JSON.parse($('#qjson').value); } catch (e) { $('#create-error').textContent = 'Questions are not valid JSON: ' + e.message; return; }
+  if (!net.send({ type: 'create', title: $('#qtitle').value, questions })) $('#create-error').textContent = 'Not connected yet';
+};
+$('#next-btn').onclick = () => net.send({ type: 'next' });
+$('#end-btn').onclick = () => { if (confirm('End the quiz for everyone?')) net.send({ type: 'end' }); };
+$('#new-btn').onclick = () => { session = null; localStorage.removeItem(KEY); showCreate(); };
+
+const show = (id, on) => $(id).classList.toggle('hidden', !on);
+
+function render() {
+  show('#s-create', !state);
+  show('#s-dash', !!state);
+  if (!state) { $('#title').textContent = 'Host a quiz'; return; }
+  $('#title').textContent = state.title;
+  const link = `${location.origin}/?code=${state.code}`;
+  $('#join-link').textContent = `${location.host}`;
+  $('#join-link').href = link;
+  $('#code').textContent = state.code;
+  $('#st-players').textContent = state.playerCount;
+  $('#st-connected').textContent = state.connected ?? '–';
+  $('#st-answered').textContent = state.phase === 'question' ? state.answered : (state.results ? state.results.answered : '–');
+
+  const last = state.index + 1 >= state.totalQuestions;
+  const nb = $('#next-btn');
+  nb.textContent = state.phase === 'lobby' ? 'Start quiz' : 'Next question';
+  nb.disabled = state.phase === 'question' || state.phase === 'ended' || (state.phase === 'reveal' && last);
+  $('#end-btn').disabled = state.phase === 'ended';
+
+  const q = state.question;
+  if (q) {
+    const full = state.questions[q.index];
+    $('#q-num').textContent = `Question ${q.index + 1} of ${q.total}`;
+    $('#q-text').textContent = q.text;
+    $('#q-text').classList.remove('muted');
+    const counts = state.phase === 'question' ? state.counts : state.results ? state.results.counts : [];
+    const total = Math.max(1, counts.reduce((a, b) => a + b, 0));
+    const reveal = state.phase !== 'question';
+    $('#bars').innerHTML = q.options.map((o, i) =>
+      `<div class="b ${reveal && i === full.correct ? 'correct' : ''}"><span>${esc(o)}${i === full.correct ? ' ✓' : ''}</span>` +
+      `<span class="t"><i style="width:${((counts[i] || 0) / total) * 100}%"></i></span><span>${counts[i] || 0}</span></div>`
+    ).join('');
+  }
+  $('#board-title').textContent = state.phase === 'ended' ? 'Final leaderboard' : 'Leaderboard';
+  $('#board').innerHTML = (state.leaderboard || []).map((p) =>
+    `<tr><td class="r">${p.rank}</td><td>${esc(p.name)}</td><td class="s">${p.score}</td></tr>`).join('') ||
+    '<tr><td class="muted">No scores yet</td></tr>';
+  $('#board-foot').textContent = state.phase === 'ended' ? 'Quiz over.' :
+    state.phase === 'reveal' && last ? 'Last question done — press End quiz to show the final board.' : 'Updates after every question.';
+  tick();
+}
+
+function tick() {
+  const q = state && state.question;
+  if (!q || state.phase !== 'question') { show('#q-timer', false); $('#q-secs').textContent = ''; return; }
+  show('#q-timer', true);
+  const t = net.serverNow();
+  if (t < q.startsAt) { $('#q-secs').textContent = `opens in ${Math.ceil((q.startsAt - t) / 1000)}s`; $('#q-timer > i').style.width = '100%'; return; }
+  const left = Math.max(0, q.endsAt - t);
+  $('#q-timer > i').style.width = ((left / (q.endsAt - q.startsAt)) * 100).toFixed(1) + '%';
+  $('#q-timer').classList.toggle('low', left < 3000);
+  $('#q-secs').textContent = left ? `${Math.ceil(left / 1000)}s left` : 'closing…';
+}
+setInterval(() => state && tick(), 100);
+render();
+</script>
+</body>
+</html>

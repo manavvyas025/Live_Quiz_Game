@@ -1,0 +1,11 @@
+{
+  "title": "Friday Night Quiz",
+  "questions": [
+    { "text": "Which planet is known as the Red Planet?", "options": ["Venus", "Mars", "Jupiter", "Mercury"], "correct": 1 },
+    { "text": "How many sides does a hexagon have?", "options": ["5", "6", "7", "8"], "correct": 1 },
+    { "text": "What is the chemical symbol for gold?", "options": ["Ag", "Gd", "Au", "Go"], "correct": 2 },
+    { "text": "Which ocean is the largest?", "options": ["Atlantic", "Indian", "Arctic", "Pacific"], "correct": 3 },
+    { "text": "What is 12 × 12?", "options": ["124", "144", "132", "154"], "correct": 1 },
+    { "text": "Which language runs natively in web browsers?", "options": ["Python", "C#", "JavaScript", "Go"], "correct": 2 }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "live-quiz",
+  "version": "1.0.0",
+  "description": "Live quiz game: host sends timed questions, players answer, live leaderboard, reconnect-safe",
+  "main": "src/server.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "load": "node scripts/load.js"
+  },
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "ws": "^8.23.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
